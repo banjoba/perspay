@@ -1,4 +1,4 @@
-const VERSION = 'perspay-v9';
+const VERSION = 'perspay-v10';
 const STICKERS = ['fed', 'full', 'night', 'ok', 'waiting', 'due', 'urgent', 'critical', 'sly', 'eating', 'morning', 'shocked', 'party', 'love', 'detective'];
 const ASSETS = [
   './',

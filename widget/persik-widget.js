@@ -1,6 +1,7 @@
-// PERSIK_WIDGET v6 — Interactive Scriptable 1.8+ widget for the shared Persik feeding diary.
-// Shows a 3-stage threshold progress bar (сытый → можно → пора → срочно) and an in-place
-// «Покормить» button powered by iOS App Intents (no app launch needed on Scriptable 1.8+).
+// PERSIK_WIDGET v7 — Animated interactive Scriptable 1.8+ widget for the Persik diary.
+// Uses native SwiftUI ProgressView ring + bar (smooth WidgetKit sweep transitions),
+// native addButton (iOS spring press feedback), live ticking timer, gradient mood shift,
+// and Retina confetti/sparkle reactions around Persik on tap.
 
 const LEGACY_SYNC_BASE = "https://185-173-144-167.sslip.io/persik/";
 const DEFAULT_APP_URL = "https://banjoba.github.io/perspay/";
@@ -28,24 +29,38 @@ const OPEN_URL = shortcutName
 const fm = FileManager.local();
 const family = config.widgetFamily || "medium";
 const cacheKey = cleanApi ? cleanApi.replace(/[^a-z0-9]/gi, "").slice(-16) : "shared";
-const stateCachePath = fm.joinPath(fm.cacheDirectory(), `persik-state-v6-${cacheKey}.json`);
+const stateCachePath = fm.joinPath(fm.cacheDirectory(), `persik-state-v7-${cacheKey}.json`);
 
 const COLORS = {
-  bg: Color.dynamic(new Color("#FBF4EA"), new Color("#221B17")),
+  bgTop: Color.dynamic(new Color("#FFF9F1"), new Color("#28201B")),
+  bgBot: Color.dynamic(new Color("#F6EBDC"), new Color("#1F1814")),
+  celebrateTop: Color.dynamic(new Color("#F3FBF2"), new Color("#1F2F23")),
+  celebrateBot: Color.dynamic(new Color("#FBF2E4"), new Color("#25201B")),
+  earlyTop: Color.dynamic(new Color("#FFF3E8"), new Color("#33231C")),
+  earlyBot: Color.dynamic(new Color("#F8E9D8"), new Color("#221B17")),
+  urgentTop: Color.dynamic(new Color("#FFF0EC"), new Color("#35201D")),
+  urgentBot: Color.dynamic(new Color("#F9E6DC"), new Color("#231A17")),
   card: Color.dynamic(new Color("#F2E6D6"), new Color("#332923")),
-  track: Color.dynamic(new Color("#EADBC8"), new Color("#3D312A")),
+  track: Color.dynamic(new Color("#E7D7C3"), new Color("#3E322B")),
   text: Color.dynamic(new Color("#4A3A2F"), new Color("#F3E9DE")),
   muted: Color.dynamic(new Color("#8C7A6B"), new Color("#BEAC9C")),
   faint: Color.dynamic(new Color("#B5A596"), new Color("#857566")),
-  btnEarlyBg: Color.dynamic(new Color("#EDE0CF"), new Color("#382E27")),
-  btnEarlyText: Color.dynamic(new Color("#7D6B5D"), new Color("#B9A696")),
   white: new Color("#FFFFFF"),
-  sage: new Color("#6FA276"),
+  sage: new Color("#66A36F"),
   peach: new Color("#E58A5F"),
-  amber: new Color("#D1941B"),
-  coral: new Color("#D95B45"),
+  amber: new Color("#D4951A"),
+  coral: new Color("#DC5A44"),
   plum: new Color("#8E6FAE"),
 };
+
+const CONFETTI_PALETTE = [
+  new Color("#F29C74"),
+  new Color("#66A36F"),
+  new Color("#F0B84B"),
+  new Color("#EC7E95"),
+  new Color("#9E7EC8"),
+  new Color("#E56B55"),
+];
 
 const PHASES = [
   { id: "fresh", label: "Сытый", short: "Сытый", tone: "sage", sticker: "fed" },
@@ -176,10 +191,12 @@ function describe(data, now, flash) {
       detail: flash ? flash.text : "Нажми «Покормить» для старта",
       last: null,
       minutes: null,
+      progressPct: 0,
       canFeed: true,
       allowClock: "",
       todayCount: 0,
       settings: s,
+      flashKind: flash ? flash.kind : null,
     };
   }
 
@@ -197,6 +214,9 @@ function describe(data, now, flash) {
   else if (minutes < s.urgentGapMin) detail = `Срочно к ${at(s.urgentGapMin)}`;
   else detail = `Ждёт уже ${duration(minutes)}!`;
 
+  const rawPct = Math.round((minutes / Math.max(1, s.urgentGapMin)) * 100);
+  const progressPct = Math.max(0, Math.min(100, rawPct));
+
   return {
     label: flash ? flash.title : (quiet && !canFeed ? "Спит" : phase.label),
     shortLabel: flash ? flash.title : (quiet && !canFeed ? "Спит" : phase.short),
@@ -205,11 +225,101 @@ function describe(data, now, flash) {
     detail: flash ? flash.text : detail,
     last,
     minutes,
+    progressPct,
     canFeed,
     allowClock,
     todayCount,
     settings: s,
+    flashKind: flash ? flash.kind : null,
   };
+}
+
+function drawSparkle(dc, cx, cy, r, color) {
+  const p = new Path();
+  p.move(new Point(cx, cy - r));
+  p.addQuadCurve(new Point(cx + r, cy), new Point(cx, cy));
+  p.addQuadCurve(new Point(cx, cy + r), new Point(cx, cy));
+  p.addQuadCurve(new Point(cx - r, cy), new Point(cx, cy));
+  p.addQuadCurve(new Point(cx, cy - r), new Point(cx, cy));
+  p.closeSubpath();
+  dc.setFillColor(color);
+  dc.addPath(p);
+  dc.fillPath();
+}
+
+function composeStickerScene(stickerImg, flashKind, canvasPt) {
+  if (!stickerImg || typeof DrawContext === "undefined") return stickerImg;
+  if (!flashKind) return stickerImg;
+
+  const dc = new DrawContext();
+  dc.size = new Size(canvasPt, canvasPt);
+  dc.opaque = false;
+  dc.respectScreenScale = true;
+
+  const s = canvasPt;
+  if (flashKind === "eating") {
+    // Soft celebratory aura + crisp 4-point sparkles & confetti dots around happy Persik
+    dc.setFillColor(new Color("#9DC3A2", 0.22));
+    dc.fillEllipse(new Rect(s * 0.1, s * 0.12, s * 0.8, s * 0.78));
+
+    const pad = s * 0.09;
+    dc.drawImageInRect(stickerImg, new Rect(pad, pad, s - pad * 2, s - pad * 2), -4);
+
+    const sparks = [
+      [0.14, 0.18, 0.085, 0],
+      [0.86, 0.16, 0.095, 2],
+      [0.90, 0.56, 0.075, 1],
+      [0.11, 0.64, 0.070, 3],
+      [0.78, 0.84, 0.075, 4],
+      [0.24, 0.86, 0.065, 5],
+    ];
+    for (const [nx, ny, nr, ci] of sparks) {
+      drawSparkle(dc, s * nx, s * ny, s * nr, CONFETTI_PALETTE[ci % CONFETTI_PALETTE.length]);
+    }
+    const dots = [
+      [0.28, 0.10, 0.045, 2],
+      [0.72, 0.09, 0.040, 3],
+      [0.93, 0.36, 0.042, 0],
+      [0.07, 0.40, 0.042, 4],
+    ];
+    for (const [nx, ny, nd, ci] of dots) {
+      dc.setFillColor(CONFETTI_PALETTE[ci % CONFETTI_PALETTE.length]);
+      dc.fillEllipse(new Rect(s * nx, s * ny, s * nd, s * nd));
+    }
+  } else if (flashKind === "sly") {
+    // Playful tilted "Хитрец!" aura with amber sparks
+    dc.setFillColor(new Color("#F2A07C", 0.22));
+    dc.fillEllipse(new Rect(s * 0.1, s * 0.12, s * 0.8, s * 0.78));
+
+    const pad = s * 0.09;
+    dc.drawImageInRect(stickerImg, new Rect(pad, pad, s - pad * 2, s - pad * 2), 5);
+
+    drawSparkle(dc, s * 0.86, s * 0.18, s * 0.085, COLORS.amber);
+    drawSparkle(dc, s * 0.14, s * 0.22, s * 0.070, COLORS.peach);
+  }
+
+  return dc.getImage();
+}
+
+function applyMoodGradient(w, info) {
+  if (typeof LinearGradient === "undefined") {
+    w.backgroundColor = COLORS.bgTop;
+    return;
+  }
+  const grad = new LinearGradient();
+  grad.locations = [0, 1];
+  grad.startPoint = new Point(0, 0);
+  grad.endPoint = new Point(1, 1);
+  if (info.flashKind === "eating") {
+    grad.colors = [COLORS.celebrateTop, COLORS.celebrateBot];
+  } else if (info.flashKind === "sly") {
+    grad.colors = [COLORS.earlyTop, COLORS.earlyBot];
+  } else if (info.tone === "coral") {
+    grad.colors = [COLORS.urgentTop, COLORS.urgentBot];
+  } else {
+    grad.colors = [COLORS.bgTop, COLORS.bgBot];
+  }
+  w.backgroundGradient = grad;
 }
 
 function addLabel(stack, text, size, color, bold) {
@@ -231,52 +341,64 @@ function addTimer(stack, last, size, color) {
   return t;
 }
 
-/* 3-zone threshold bar: [0..minGap] [minGap..dueGap] [dueGap..urgentGap] */
-function addThresholdBar(parent, info, totalWidth, barHeight, showLegend) {
+/* Native SwiftUI circular ProgressView wrapping Persik's sticker (smooth arc sweep on update) */
+function addAnimatedStickerRing(parent, heroImg, info, outerPt, imgPt, thickness) {
+  const toneColor = COLORS[info.tone] || COLORS.peach;
+  if (typeof parent.addProgress === "function") {
+    const ringPct = info.flashKind === "eating" ? 100 : info.progressPct;
+    const ringColor = info.flashKind === "eating" ? COLORS.sage : toneColor;
+    const ring = parent.addProgress(ringPct, {
+      style: "circular",
+      progressColor: ringColor,
+      trackColor: COLORS.track,
+      thickness,
+    });
+    ring.size = new Size(outerPt, outerPt);
+    ring.centerAlignContent();
+    if (heroImg) {
+      const img = ring.addImage(heroImg);
+      img.imageSize = new Size(imgPt, imgPt);
+    }
+    return ring;
+  }
+  const box = parent.addStack();
+  box.size = new Size(outerPt, outerPt);
+  box.centerAlignContent();
+  if (heroImg) {
+    const img = box.addImage(heroImg);
+    img.imageSize = new Size(outerPt, outerPt);
+  }
+  return box;
+}
+
+/* Native SwiftUI linear ProgressView + threshold legend (smooth bar sweep on update) */
+function addAnimatedThresholdBar(parent, info, totalWidth, barHeight, showLegend) {
   const s = info.settings;
   const mins = info.minutes;
-  const gap = 4;
-  const usable = totalWidth - gap * 2;
-  const span1 = Math.max(1, s.minGapMin);
-  const span2 = Math.max(1, s.dueGapMin - s.minGapMin);
-  const span3 = Math.max(1, s.urgentGapMin - s.dueGapMin);
-  const totalSpan = span1 + span2 + span3;
-
-  const w1 = Math.max(18, Math.round((usable * span1) / totalSpan));
-  const w2 = Math.max(18, Math.round((usable * span2) / totalSpan));
-  const w3 = Math.max(18, usable - w1 - w2);
-
   const barColor = COLORS[info.tone] || COLORS.peach;
-  const segments = [
-    { from: 0, to: s.minGapMin, width: w1 },
-    { from: s.minGapMin, to: s.dueGapMin, width: w2 },
-    { from: s.dueGapMin, to: s.urgentGapMin, width: w3 },
-  ];
 
-  const row = parent.addStack();
-  row.layoutHorizontally();
-  row.spacing = gap;
-
-  const radius = Math.floor(barHeight / 2);
-  for (const seg of segments) {
-    const track = row.addStack();
+  if (typeof parent.addProgress === "function") {
+    const bar = parent.addProgress(info.progressPct, {
+      style: "linear",
+      progressColor: barColor,
+      trackColor: COLORS.track,
+      thickness: barHeight,
+    });
+    bar.size = new Size(totalWidth, barHeight);
+  } else {
+    const track = parent.addStack();
     track.layoutHorizontally();
     track.spacing = 0;
-    track.size = new Size(seg.width, barHeight);
-    track.cornerRadius = radius;
+    track.size = new Size(totalWidth, barHeight);
+    track.cornerRadius = Math.floor(barHeight / 2);
     track.backgroundColor = COLORS.track;
-
-    const frac = mins == null
-      ? 0
-      : Math.max(0, Math.min(1, (mins - seg.from) / Math.max(1, seg.to - seg.from)));
-
-    if (frac > 0) {
-      const fillW = frac >= 0.98 ? seg.width : Math.max(barHeight, Math.round(seg.width * frac));
+    if (info.progressPct > 0) {
+      const fillW = Math.max(barHeight, Math.round((totalWidth * info.progressPct) / 100));
       const fill = track.addStack();
-      fill.size = new Size(Math.min(seg.width, fillW), barHeight);
-      fill.cornerRadius = radius;
+      fill.size = new Size(Math.min(totalWidth, fillW), barHeight);
+      fill.cornerRadius = Math.floor(barHeight / 2);
       fill.backgroundColor = barColor;
-      if (fillW < seg.width) track.addSpacer();
+      if (fillW < totalWidth) track.addSpacer();
     }
   }
 
@@ -284,99 +406,110 @@ function addThresholdBar(parent, info, totalWidth, barHeight, showLegend) {
     parent.addSpacer(3);
     const leg = parent.addStack();
     leg.layoutHorizontally();
-    const c1 = mins != null && mins >= s.minGapMin ? COLORS.peach : COLORS.faint;
-    const c2 = mins != null && mins >= s.dueGapMin ? COLORS.amber : COLORS.faint;
-    const c3 = mins != null && mins >= s.urgentGapMin ? COLORS.coral : COLORS.faint;
-    addLabel(leg, `${hoursLabel(s.minGapMin)} можно`, 9.5, c1, mins != null && mins >= s.minGapMin);
+    const okReached = mins != null && mins >= s.minGapMin;
+    const dueReached = mins != null && mins >= s.dueGapMin;
+    const urgReached = mins != null && mins >= s.urgentGapMin;
+    addLabel(leg, `${okReached ? "●" : "○"} ${hoursLabel(s.minGapMin)} можно`, 9.5, okReached ? COLORS.peach : COLORS.faint, okReached);
     leg.addSpacer();
-    addLabel(leg, `${hoursLabel(s.dueGapMin)} пора`, 9.5, c2, mins != null && mins >= s.dueGapMin);
+    addLabel(leg, `${dueReached ? "●" : "○"} ${hoursLabel(s.dueGapMin)} пора`, 9.5, dueReached ? COLORS.amber : COLORS.faint, dueReached);
     leg.addSpacer();
-    addLabel(leg, `${hoursLabel(s.urgentGapMin)} срочно`, 9.5, c3, mins != null && mins >= s.urgentGapMin);
+    addLabel(leg, `${urgReached ? "●" : "○"} ${hoursLabel(s.urgentGapMin)}!`, 9.5, urgReached ? COLORS.coral : COLORS.faint, urgReached);
   }
 }
 
-function attachAction(stack, title, actionId, fallbackWidget) {
-  if (typeof stack.setAction === "function") {
-    stack.setAction(title, { id: actionId });
-    return true;
+/* Native iOS WidgetKit interactive button (real spring press & highlight animation) */
+function addInteractiveFeedControls(parent, info, compact) {
+  let btnTitle;
+  if (info.flashKind === "eating") {
+    btnTitle = compact ? "✨ Сытый!" : "✨ Ням! Записано";
+  } else if (info.flashKind === "sly") {
+    btnTitle = compact ? `🙈 С ${info.allowClock}` : `🙈 Рано · с ${info.allowClock}`;
+  } else if (info.canFeed) {
+    btnTitle = compact ? "🐾 Покормить" : "🐾 Покормить Персика";
+  } else {
+    btnTitle = compact ? `🐾 С ${info.allowClock}` : `🐾 Можно с ${info.allowClock}`;
   }
-  if (fallbackWidget && typeof fallbackWidget.addButton === "function") {
-    fallbackWidget.addButton(title, { id: actionId });
-    return true;
+
+  const row = parent.addStack();
+  row.layoutHorizontally();
+  row.centerAlignContent();
+
+  if (typeof row.addButton === "function") {
+    row.addButton(btnTitle, { id: "feed" });
+    if (!compact && typeof row.addRefreshButton === "function") {
+      row.addSpacer(6);
+      row.addRefreshButton("↻");
+    }
+    return;
   }
-  return false;
+
+  const pill = row.addStack();
+  pill.layoutHorizontally();
+  pill.centerAlignContent();
+  pill.cornerRadius = 10;
+  pill.setPadding(6, 12, 6, 12);
+  pill.backgroundColor = info.canFeed ? COLORS.peach : COLORS.card;
+  addLabel(pill, btnTitle, 12, info.canFeed ? COLORS.white : COLORS.muted, true);
+  if (typeof pill.setAction === "function") {
+    pill.setAction("Покормить Персика", { id: "feed" });
+  }
 }
 
 async function buildSmall(info, offline) {
   const w = new ListWidget();
-  w.backgroundColor = COLORS.bg;
+  applyMoodGradient(w, info);
   w.setPadding(12, 12, 11, 12);
 
   const toneColor = COLORS[info.tone] || COLORS.peach;
-  const sticker = await loadSticker(info.sticker);
+  const rawSticker = await loadSticker(info.sticker);
+  const heroImg = composeStickerScene(rawSticker, info.flashKind, 120);
 
   const top = w.addStack();
   top.layoutHorizontally();
   top.centerAlignContent();
-  if (sticker) {
-    const img = top.addImage(sticker);
-    img.imageSize = new Size(44, 44);
-    top.addSpacer(7);
-  }
+  addAnimatedStickerRing(top, heroImg, info, 52, 40, 4.5);
+  top.addSpacer(8);
+
   const head = top.addStack();
   head.layoutVertically();
   addLabel(head, info.shortLabel.toUpperCase(), 13, toneColor, true);
-  addTimer(head, info.last, 20, COLORS.text);
+  addTimer(head, info.last, 19, COLORS.text);
 
   w.addSpacer(6);
-  addThresholdBar(w, info, 128, 8, false);
-  w.addSpacer(4);
-  addLabel(w, offline ? "офлайн · кэш" : info.detail, 10, COLORS.muted, false);
+  addAnimatedThresholdBar(w, info, 128, 7, false);
+  w.addSpacer(3);
+  addLabel(w, offline ? "офлайн · кэш" : info.detail, 10, COLORS.muted, Boolean(info.flashKind));
 
   w.addSpacer();
-
-  const btnText = info.canFeed ? "🐾 Покормить" : `🐾 С ${info.allowClock}`;
-  const btn = w.addStack();
-  btn.layoutHorizontally();
-  btn.centerAlignContent();
-  btn.cornerRadius = 10;
-  btn.setPadding(6, 8, 6, 8);
-  btn.backgroundColor = info.canFeed ? (info.tone === "coral" ? COLORS.coral : COLORS.peach) : COLORS.btnEarlyBg;
-  btn.addSpacer();
-  addLabel(btn, btnText, 12, info.canFeed ? COLORS.white : COLORS.btnEarlyText, true);
-  btn.addSpacer();
-  attachAction(btn, "Покормить Персика", "feed", null);
-
+  addInteractiveFeedControls(w, info, true);
   return w;
 }
 
 async function buildMediumOrLarge(info, offline) {
   const w = new ListWidget();
-  w.backgroundColor = COLORS.bg;
-  w.setPadding(13, 14, 12, 14);
+  applyMoodGradient(w, info);
+  w.setPadding(12, 14, 12, 14);
 
   const toneColor = COLORS[info.tone] || COLORS.peach;
-  const sticker = await loadSticker(info.sticker);
+  const rawSticker = await loadSticker(info.sticker);
+  const heroImg = composeStickerScene(rawSticker, info.flashKind, 180);
 
   const main = w.addStack();
   main.layoutHorizontally();
   main.centerAlignContent();
 
-  // Left column: Persik sticker + today counter (tapping opens diary)
+  // Left column: animated circular ring around Persik + today count (tap opens diary)
   const left = main.addStack();
   left.layoutVertically();
   left.centerAlignContent();
   left.url = OPEN_URL;
-  if (sticker) {
-    const img = left.addImage(sticker);
-    img.imageSize = new Size(82, 82);
-  }
-  left.addSpacer(3);
+  addAnimatedStickerRing(left, heroImg, info, 88, 68, 6);
+  left.addSpacer(4);
   addLabel(left, offline ? "офлайн" : `Сегодня: ${info.todayCount}`, 10, COLORS.muted, true);
 
   main.addSpacer(12);
 
-  // Right column: status + timer, subtitle, 3-zone bar, interactive button
+  // Right column: status + live timer, subtitle, animated bar + scale, native interactive button
   const right = main.addStack();
   right.layoutVertically();
 
@@ -390,41 +523,16 @@ async function buildMediumOrLarge(info, offline) {
   timer.rightAlignText();
 
   right.addSpacer(2);
-  const sub = info.last ? `Ел в ${clock(info.last.at)} · ${info.detail}` : info.detail;
-  addLabel(right, sub, 11, COLORS.muted, false);
+  const sub = info.flashKind
+    ? info.detail
+    : (info.last ? `Ел в ${clock(info.last.at)} · ${info.detail}` : info.detail);
+  addLabel(right, sub, 11, info.flashKind ? COLORS.text : COLORS.muted, Boolean(info.flashKind));
 
   right.addSpacer(7);
-  addThresholdBar(right, info, 198, 9, true);
+  addAnimatedThresholdBar(right, info, 196, 8, true);
 
   right.addSpacer();
-
-  const actions = right.addStack();
-  actions.layoutHorizontally();
-  actions.centerAlignContent();
-
-  const btnText = info.canFeed ? "🐾 Покормить Персика" : `🐾 Сытый · можно с ${info.allowClock}`;
-  const btn = actions.addStack();
-  btn.layoutHorizontally();
-  btn.centerAlignContent();
-  btn.cornerRadius = 10;
-  btn.setPadding(7, 12, 7, 12);
-  btn.backgroundColor = info.canFeed ? (info.tone === "coral" ? COLORS.coral : COLORS.peach) : COLORS.btnEarlyBg;
-  btn.addSpacer();
-  addLabel(btn, btnText, 12.5, info.canFeed ? COLORS.white : COLORS.btnEarlyText, true);
-  btn.addSpacer();
-  attachAction(btn, "Покормить Персика", "feed", null);
-
-  if (typeof btn.setAction === "function") {
-    actions.addSpacer(6);
-    const ref = actions.addStack();
-    ref.layoutHorizontally();
-    ref.centerAlignContent();
-    ref.cornerRadius = 10;
-    ref.setPadding(7, 10, 7, 10);
-    ref.backgroundColor = COLORS.card;
-    addLabel(ref, "↻", 13, COLORS.text, true);
-    ref.setAction("Обновить", { id: "refresh" });
-  }
+  addInteractiveFeedControls(right, info, false);
 
   return w;
 }
@@ -443,8 +551,7 @@ function buildAccessory(info) {
   const st = w.addStack();
   st.layoutVertically();
   addLabel(st, `Персик · ${info.shortLabel}`, 13, COLORS.text, true);
-  const frac = info.minutes == null ? 0 : Math.min(1, info.minutes / Math.max(1, info.settings.urgentGapMin));
-  const filled = Math.round(frac * 6);
+  const filled = Math.round((info.progressPct / 100) * 6);
   const bar = "▰".repeat(filled) + "▱".repeat(6 - filled);
   addLabel(st, `${bar} ${info.last ? duration(info.minutes) : "пусто"}`, 11, COLORS.text, false);
   addLabel(st, info.detail, 10, COLORS.text, false);
@@ -453,7 +560,7 @@ function buildAccessory(info) {
 
 function buildMessage(title, text) {
   const w = new ListWidget();
-  w.backgroundColor = COLORS.bg;
+  w.backgroundColor = COLORS.bgTop;
   w.setPadding(14, 14, 14, 14);
   addLabel(w, "Персик", 12, COLORS.muted, true);
   addLabel(w, title, 15, COLORS.text, true);
@@ -497,11 +604,11 @@ async function main() {
     const res = await feedNow();
     if (res && res.state) preloaded = { data: res.state, offline: false };
     if (res && res.ok) {
-      flash = { title: "Ням!", tone: "sage", sticker: "eating", text: res.message || "Покормлен!" };
+      flash = { kind: "eating", title: "🎉 Ням!", tone: "sage", sticker: "eating", text: res.message || "Миска полная!" };
     } else if (res && res.early) {
-      flash = { title: "Рано!", tone: "peach", sticker: "sly", text: res.message || "Ещё рано кормить" };
+      flash = { kind: "sly", title: "Хитрец!", tone: "peach", sticker: "sly", text: res.message || "Ещё рано кормить" };
     } else {
-      flash = { title: "Ошибка", tone: "coral", sticker: "detective", text: (res && res.message) || "Нет связи" };
+      flash = { kind: "error", title: "Ошибка", tone: "coral", sticker: "detective", text: (res && res.message) || "Нет связи" };
     }
   }
 
@@ -524,7 +631,7 @@ async function main() {
     }
   }
 
-  const nextRefreshMs = flash && flash.title !== "Ням!" ? 25000 : REFRESH_MINUTES * 60000;
+  const nextRefreshMs = flash ? 20000 : REFRESH_MINUTES * 60000;
   widget.refreshAfterDate = new Date(Date.now() + nextRefreshMs);
   Script.setWidget(widget);
   Script.complete();
