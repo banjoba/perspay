@@ -1,129 +1,369 @@
-import { getState, subscribe, mergeFeedings } from './store.js';
+import {
+  getState, onMutation, applyServerState, mergeFeedings, addFeeding, removeFeeding,
+} from './store.js';
 
-export const SYNC_BASE = 'https://185-173-144-167.sslip.io/persik/';
-export const WIDGET_SOURCE = 'https://banjoba.github.io/perspay/widget/persik-widget.js';
-const META_KEY = 'perspay.sync';
-const PUSH_DELAY_MS = 1500;
-const PULL_THROTTLE_MS = 45000;
-let lastPullAt = 0;
+export const LEGACY_SYNC_BASE = 'https://185-173-144-167.sslip.io/persik/';
+export const IS_HOSTED_SERVER = location.hostname !== 'banjoba.github.io';
+
+const API_BASE = IS_HOSTED_SERVER ? new URL('api/', location.href).href : null;
+const WIDGET_SOURCE = new URL('widget/persik-widget.js', location.href).href;
+
+const LEGACY_META_KEY = 'perspay.sync';
+const OUTBOX_KEY = 'perspay.outbox.v1';
+const MIGRATED_KEY = 'perspay.migrated.v9';
+const PULL_THROTTLE_MS = 10000;
 
 const listeners = new Set();
-let pushTimer = null;
+let lastPullAt = 0;
+let flushing = false;
+let eventSource = null;
+let reconnectTimer = null;
 
-function loadMeta() {
-  let stored = {};
+const status = {
+  online: navigator.onLine !== false,
+  live: false,
+  lastSyncAt: 0,
+  lastError: '',
+  pendingCount: 0,
+};
+
+function loadOutbox() {
   try {
-    stored = JSON.parse(localStorage.getItem(META_KEY)) || {};
+    const parsed = JSON.parse(localStorage.getItem(OUTBOX_KEY));
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    stored = {};
+    return [];
   }
-  return { ...stored, token: stored.token || makeToken(), enabled: stored.enabled !== false };
 }
 
-function saveMeta() {
+let outbox = loadOutbox();
+status.pendingCount = outbox.length;
+
+function saveOutbox() {
+  status.pendingCount = outbox.length;
   try {
-    localStorage.setItem(META_KEY, JSON.stringify(meta));
+    localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox));
   } catch {
     /* ignore */
   }
-  listeners.forEach((fn) => fn(meta));
+  notify();
 }
 
-function makeToken() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+function notify() {
+  listeners.forEach((fn) => fn({ ...status }));
 }
 
-let meta = loadMeta();
-
-export function getSyncMeta() {
-  return meta;
+export function getSyncStatus() {
+  return { ...status };
 }
 
 export function onSyncChange(fn) {
   listeners.add(fn);
+  return () => listeners.delete(fn);
 }
 
-export function isValidToken(token) {
-  return /^[a-f0-9]{24,64}$/.test(token);
+async function apiRequest(path, { method = 'GET', body = null, keepalive = false } = {}) {
+  const opts = { method, cache: 'no-store', keepalive, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const response = await fetch(API_BASE + path, opts);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(String(response.status));
+  return data;
 }
 
-export function enableSync() {
-  if (!meta.token) meta.token = makeToken();
-  meta.enabled = true;
-  meta.lastError = '';
-  saveMeta();
-  schedulePush(0);
+function markSynced(remoteState) {
+  status.online = true;
+  status.lastSyncAt = Date.now();
+  status.lastError = '';
+  if (remoteState) applyServerState(remoteState, { pendingOps: outbox });
+  notify();
 }
 
-export function disableSync() {
-  meta.enabled = false;
-  saveMeta();
+function markOffline(message = 'Нет связи, изменения сохранены на телефоне') {
+  status.lastError = message;
+  notify();
 }
 
-export function adoptToken(token) {
-  meta = { ...meta, token, enabled: true, lastError: '' };
-  saveMeta();
+/* ---------- Hosted shared server mode ---------- */
+
+function enqueue(op) {
+  if (op.type === 'settings') {
+    outbox = outbox.filter((item) => item.type !== 'settings');
+  } else if (op.type === 'delete') {
+    const hadPendingAdd = outbox.some((item) => item.type === 'add' && item.feeding?.id === op.id);
+    outbox = outbox.filter((item) => !((item.type === 'add' && item.feeding?.id === op.id) || (item.type === 'update' && item.id === op.id)));
+    if (hadPendingAdd) {
+      saveOutbox();
+      return;
+    }
+  } else if (op.type === 'reset') {
+    outbox = [];
+  }
+  outbox.push(op);
+  saveOutbox();
+  flushOutbox();
 }
 
-export function schedulePush(delay = PUSH_DELAY_MS) {
-  if (!meta.enabled || !meta.token) return;
-  clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => pushNow(), delay);
-}
-
-export async function pushNow({ keepalive = false } = {}) {
-  if (!meta.enabled || !meta.token) return false;
-  clearTimeout(pushTimer);
+export async function flushOutbox({ keepalive = false } = {}) {
+  if (!IS_HOSTED_SERVER || flushing || !outbox.length) return;
+  flushing = true;
   try {
-    const response = await fetch(SYNC_BASE + meta.token, {
+    while (outbox.length) {
+      const op = outbox[0];
+      let res = null;
+      if (op.type === 'add') {
+        res = await apiRequest('feedings', { method: 'POST', body: op.feeding, keepalive });
+      } else if (op.type === 'update') {
+        res = await apiRequest(`feedings/${encodeURIComponent(op.id)}`, { method: 'PUT', body: op.patch, keepalive });
+      } else if (op.type === 'delete') {
+        res = await apiRequest(`feedings/${encodeURIComponent(op.id)}`, { method: 'DELETE', keepalive });
+      } else if (op.type === 'settings') {
+        res = await apiRequest('settings', { method: 'PUT', body: op.settings, keepalive });
+      } else if (op.type === 'reset') {
+        res = await apiRequest('reset', { method: 'POST', body: {}, keepalive });
+      } else if (op.type === 'replace') {
+        res = await apiRequest('merge', {
+          method: 'POST',
+          body: { feedings: op.state?.feedings || [], settings: op.state?.settings, replace: false },
+          keepalive,
+        });
+      }
+      outbox.shift();
+      saveOutbox();
+      if (res?.state) markSynced(res.state);
+    }
+  } catch {
+    markOffline();
+  } finally {
+    flushing = false;
+  }
+}
+
+export async function feedPersikNow({ onRemoteEarly } = {}) {
+  const at = Date.now();
+  const optimistic = addFeeding(at, '', { sync: false });
+  let activeId = optimistic.id;
+
+  if (!IS_HOSTED_SERVER) {
+    legacyPush().catch(() => {});
+    return { undo: () => removeFeeding(activeId) };
+  }
+
+  apiRequest('feed', { method: 'POST', body: { note: '' } })
+    .then((res) => {
+      if (res.ok && res.feeding) {
+        removeFeeding(optimistic.id, { sync: false });
+        activeId = res.feeding.id;
+        markSynced(res.state);
+        return;
+      }
+      if (res.early) {
+        removeFeeding(optimistic.id, { sync: false });
+        markSynced(res.state);
+        if (onRemoteEarly) onRemoteEarly(res);
+      }
+    })
+    .catch(() => {
+      enqueue({ type: 'add', feeding: optimistic });
+    });
+
+  return {
+    undo: () => removeFeeding(activeId),
+  };
+}
+
+export async function importBackup(parsed) {
+  if (!IS_HOSTED_SERVER) {
+    const added = mergeFeedings(parsed.feedings || []);
+    legacyPush().catch(() => {});
+    return { added, total: getState().feedings.length };
+  }
+  const res = await apiRequest('merge', {
+    method: 'POST',
+    body: { feedings: parsed.feedings || [], replace: false },
+  });
+  markSynced(res.state);
+  return { added: res.added || 0, total: res.state?.feedings?.length || 0 };
+}
+
+async function rescueLocalHistoryOnce() {
+  if (!IS_HOSTED_SERVER) return;
+  let migrated = false;
+  try {
+    migrated = localStorage.getItem(MIGRATED_KEY) === '1';
+  } catch {
+    migrated = false;
+  }
+  if (migrated) return;
+  const existing = getState().feedings;
+  try {
+    if (existing.length) {
+      const res = await apiRequest('merge', { method: 'POST', body: { feedings: existing } });
+      markSynced(res.state);
+    }
+    localStorage.setItem(MIGRATED_KEY, '1');
+  } catch {
+    /* retry next time */
+  }
+}
+
+export async function pullNow() {
+  if (!IS_HOSTED_SERVER) return legacyPull();
+  await flushOutbox();
+  try {
+    const state = await apiRequest('state');
+    lastPullAt = Date.now();
+    markSynced(state);
+    return { ok: true, count: state.feedings?.length || 0 };
+  } catch {
+    markOffline();
+    return { ok: false };
+  }
+}
+
+export function pullIfDue() {
+  if (Date.now() - lastPullAt < PULL_THROTTLE_MS) return;
+  lastPullAt = Date.now();
+  pullNow().catch(() => {});
+}
+
+function connectLiveStream() {
+  if (!IS_HOSTED_SERVER || typeof EventSource === 'undefined') return;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  clearTimeout(reconnectTimer);
+  const es = new EventSource(`${API_BASE}events`);
+  eventSource = es;
+
+  es.addEventListener('state', (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      status.live = true;
+      markSynced(data);
+    } catch {
+      /* ignore malformed frame */
+    }
+  });
+
+  es.onopen = () => {
+    status.live = true;
+    status.online = true;
+    status.lastError = '';
+    notify();
+  };
+
+  es.onerror = () => {
+    status.live = false;
+    notify();
+    es.close();
+    if (eventSource === es) eventSource = null;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      if (!document.hidden) connectLiveStream();
+    }, 5000);
+  };
+}
+
+/* ---------- Legacy GitHub Pages bridge ---------- */
+
+function loadLegacyToken() {
+  try {
+    const meta = JSON.parse(localStorage.getItem(LEGACY_META_KEY)) || {};
+    if (meta.token) return meta.token;
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const token = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(LEGACY_META_KEY, JSON.stringify({ token, enabled: true }));
+    return token;
+  } catch {
+    return '';
+  }
+}
+
+async function legacyPush({ keepalive = false } = {}) {
+  const token = loadLegacyToken();
+  if (!token) return false;
+  try {
+    const res = await fetch(LEGACY_SYNC_BASE + token, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
       body: JSON.stringify(getState()),
       keepalive,
     });
-    if (!response.ok) throw new Error(String(response.status));
-    meta.lastPushAt = Date.now();
-    meta.lastError = '';
+    if (!res.ok) throw new Error(String(res.status));
+    const payload = await res.json().catch(() => null);
+    if (payload?.state) applyServerState(payload.state);
+    status.lastSyncAt = Date.now();
+    status.lastError = '';
+    notify();
+    return true;
   } catch {
-    meta.lastError = 'Не удалось отправить, попробую позже';
+    markOffline();
+    return false;
   }
-  saveMeta();
-  return !meta.lastError;
 }
 
-export async function pullNow() {
-  if (!meta.token) return { status: 'no-token' };
-  const response = await fetch(SYNC_BASE + meta.token, { cache: 'no-store' });
-  if (response.status === 404) return { status: 'empty' };
-  if (!response.ok) throw new Error(String(response.status));
-  const data = await response.json();
-  if (!Array.isArray(data.feedings)) throw new Error('bad data');
-  if (!data.feedings.length) return { status: 'empty' };
-  return { status: 'ok', added: mergeFeedings(data.feedings), remote: data.feedings.length };
+async function legacyPull() {
+  const token = loadLegacyToken();
+  if (!token) return { ok: false };
+  try {
+    const res = await fetch(LEGACY_SYNC_BASE + token, { cache: 'no-store' });
+    if (res.status === 404) return { ok: true, count: 0 };
+    if (!res.ok) throw new Error(String(res.status));
+    const data = await res.json();
+    if (Array.isArray(data?.feedings)) {
+      if (data.rev) applyServerState(data);
+      else mergeFeedings(data.feedings);
+    }
+    status.lastSyncAt = Date.now();
+    status.lastError = '';
+    notify();
+    return { ok: true, count: data.feedings?.length || 0 };
+  } catch {
+    markOffline();
+    return { ok: false };
+  }
 }
 
-export function widgetStub(token) {
+/* ---------- Scriptable 1.8 interactive widget stub ---------- */
+
+export function widgetStub() {
+  const appUrl = new URL('./', location.href).href;
+  const apiUrl = IS_HOSTED_SERVER ? API_BASE : `${LEGACY_SYNC_BASE}${loadLegacyToken()}`;
   return [
-    '// Персик — виджет кормления. Код виджета подгружается с сайта приложения.',
-    `const TOKEN = "${token}";`,
-    '// Имя команды в «Быстрых командах», которая открывает приложение. Пусто = открывать сайт в Safari.',
-    'const OPEN_SHORTCUT = "Персик";',
+    '// Персик — интерактивный виджет кормления (Scriptable 1.8+).',
+    '// Нажатие на кнопку «Покормить» работает прямо на экране без открытия приложения.',
+    `const API_URL = "${apiUrl}";`,
+    `const APP_URL = "${appUrl}";`,
+    '// Имя команды в «Быстрых командах» для открытия иконки с экрана «Домой» (пусто = открыть ссылку напрямую).',
+    'const OPEN_SHORTCUT = "";',
     `const SOURCE = "${WIDGET_SOURCE}";`,
     'const fm = FileManager.local();',
-    'const cachePath = fm.joinPath(fm.cacheDirectory(), "persik-widget.js");',
-    'let code = null;',
-    'try {',
-    '  const req = new Request(SOURCE);',
-    '  req.timeoutInterval = 10;',
-    '  const fresh = await req.loadString();',
-    '  if (fresh.includes("PERSIK_WIDGET")) { code = fresh; fm.writeString(cachePath, fresh); }',
-    '} catch (e) {}',
-    'if (!code && fm.fileExists(cachePath)) code = fm.readString(cachePath);',
+    'const cachePath = fm.joinPath(fm.cacheDirectory(), "persik-widget-v6.js");',
+    'const stampPath = fm.joinPath(fm.cacheDirectory(), "persik-widget-v6.ts");',
+    'const isAction = Boolean(args.widgetAction && args.widgetAction.id);',
+    'let code = fm.fileExists(cachePath) ? fm.readString(cachePath) : null;',
+    'const ageMs = fm.fileExists(stampPath) ? Date.now() - Number(fm.readString(stampPath) || 0) : 1e12;',
+    'if (!code || (!isAction && ageMs > 900000)) {',
+    '  try {',
+    '    const req = new Request(SOURCE);',
+    '    req.timeoutInterval = 8;',
+    '    const fresh = await req.loadString();',
+    '    if (fresh.includes("PERSIK_WIDGET")) {',
+    '      code = fresh;',
+    '      fm.writeString(cachePath, fresh);',
+    '      fm.writeString(stampPath, String(Date.now()));',
+    '    }',
+    '  } catch (e) {}',
+    '}',
     'try {',
     '  if (!code) throw new Error("нужен интернет при первом запуске");',
     '  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;',
-    '  await new AsyncFunction("TOKEN", "OPEN_SHORTCUT", code)(TOKEN, OPEN_SHORTCUT);',
+    '  await new AsyncFunction("API_URL", "APP_URL", "OPEN_SHORTCUT", code)(API_URL, APP_URL, OPEN_SHORTCUT);',
     '} catch (e) {',
     '  const w = new ListWidget();',
     '  w.addText("Персик: " + e.message);',
@@ -134,20 +374,44 @@ export function widgetStub(token) {
   ].join('\n');
 }
 
-export function pullIfDue() {
-  if (!meta.enabled || !meta.token || Date.now() - lastPullAt < PULL_THROTTLE_MS) return;
-  lastPullAt = Date.now();
-  pullNow().catch(() => {});
-}
-
 export function initSync() {
-  saveMeta();
-  subscribe(() => schedulePush());
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && pushTimer) pushNow({ keepalive: true });
-    if (!document.hidden) pullIfDue();
+  onMutation((op) => {
+    if (IS_HOSTED_SERVER) enqueue(op);
+    else legacyPush().catch(() => {});
   });
-  window.addEventListener('pageshow', pullIfDue);
-  if (meta.enabled && meta.token && !meta.lastPushAt) schedulePush(0);
-  else pullIfDue();
+
+  window.addEventListener('online', () => {
+    status.online = true;
+    notify();
+    pullNow().catch(() => {});
+    if (!eventSource) connectLiveStream();
+  });
+
+  window.addEventListener('offline', () => {
+    status.online = false;
+    status.live = false;
+    notify();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (IS_HOSTED_SERVER && outbox.length) flushOutbox({ keepalive: true });
+    } else {
+      pullIfDue();
+      if (!eventSource) connectLiveStream();
+    }
+  });
+
+  window.addEventListener('pageshow', () => {
+    pullIfDue();
+    if (!eventSource) connectLiveStream();
+  });
+
+  if (IS_HOSTED_SERVER) {
+    rescueLocalHistoryOnce()
+      .then(() => pullNow())
+      .then(() => connectLiveStream());
+  } else {
+    legacyPush().then(() => legacyPull());
+  }
 }

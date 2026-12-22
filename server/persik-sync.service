@@ -1,11 +1,14 @@
 [Unit]
-Description=Persik feeding sync endpoint
+Description=Persik shared feeding diary PWA and sync server
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/persik-sync/persik_sync.py
-Environment=PERSIK_DATA=/var/lib/persik-sync
+ExecStart=/usr/bin/python3 /opt/persik/server/persik_sync.py
+WorkingDirectory=/opt/persik
+Environment=PERSIK_PUBLIC=/opt/persik
+Environment=PERSIK_DATA=/var/lib/persik
 Environment=PERSIK_PORT=8890
+Environment=PERSIK_HOST=127.0.0.1
 Environment=PERSIK_ORIGIN=https://banjoba.github.io
 Environment=PERSIK_TZ=Europe/Moscow
 Restart=always

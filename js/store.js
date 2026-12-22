@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = {
 };
 
 const listeners = new Set();
+const mutationListeners = new Set();
 let state = load();
 
 function emptyState() {
@@ -44,7 +45,11 @@ function persist() {
   listeners.forEach((fn) => fn(state));
 }
 
-function makeId() {
+function emitMutation(op) {
+  mutationListeners.forEach((fn) => fn(op));
+}
+
+export function makeId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
@@ -57,27 +62,64 @@ export function subscribe(fn) {
   return () => listeners.delete(fn);
 }
 
-export function addFeeding(at = Date.now(), note = '') {
-  const feeding = { id: makeId(), at, note };
-  state.feedings = [...state.feedings, feeding].sort((a, b) => a.at - b.at);
+export function onMutation(fn) {
+  mutationListeners.add(fn);
+  return () => mutationListeners.delete(fn);
+}
+
+export function addFeeding(at = Date.now(), note = '', { id = makeId(), sync = true } = {}) {
+  const feeding = { id, at, note };
+  state.feedings = [...state.feedings.filter((f) => f.id !== id), feeding].sort((a, b) => a.at - b.at);
   persist();
+  if (sync) emitMutation({ type: 'add', feeding });
   return feeding;
 }
 
-export function updateFeeding(id, patch) {
+export function updateFeeding(id, patch, { sync = true } = {}) {
+  let updated = null;
   state.feedings = state.feedings
-    .map((f) => (f.id === id ? { ...f, ...patch } : f))
+    .map((f) => {
+      if (f.id !== id) return f;
+      updated = { ...f, ...patch };
+      return updated;
+    })
     .sort((a, b) => a.at - b.at);
   persist();
+  if (sync && updated) emitMutation({ type: 'update', id, patch: { at: updated.at, note: updated.note } });
 }
 
-export function removeFeeding(id) {
+export function removeFeeding(id, { sync = true } = {}) {
+  const existed = state.feedings.some((f) => f.id === id);
   state.feedings = state.feedings.filter((f) => f.id !== id);
   persist();
+  if (sync && existed) emitMutation({ type: 'delete', id });
 }
 
-export function updateSettings(patch) {
+export function updateSettings(patch, { sync = true } = {}) {
   state.settings = { ...state.settings, ...patch };
+  persist();
+  if (sync) emitMutation({ type: 'settings', settings: { ...state.settings } });
+}
+
+export function applyServerState(remote, { pendingOps = [] } = {}) {
+  if (!remote || !Array.isArray(remote.feedings)) return;
+  let next = normalize(remote);
+  for (const op of pendingOps) {
+    if (op.type === 'add' && op.feeding) {
+      next.feedings = [...next.feedings.filter((f) => f.id !== op.feeding.id), op.feeding];
+    } else if (op.type === 'update' && op.id && op.patch) {
+      next.feedings = next.feedings.map((f) => (f.id === op.id ? { ...f, ...op.patch } : f));
+    } else if (op.type === 'delete' && op.id) {
+      next.feedings = next.feedings.filter((f) => f.id !== op.id);
+    } else if (op.type === 'settings' && op.settings) {
+      next.settings = { ...next.settings, ...op.settings };
+    }
+  }
+  next.feedings.sort((a, b) => a.at - b.at);
+  const prevSnap = JSON.stringify(state);
+  const nextSnap = JSON.stringify(next);
+  if (prevSnap === nextSnap) return;
+  state = next;
   persist();
 }
 
@@ -100,14 +142,16 @@ export function mergeFeedings(incoming) {
   return added;
 }
 
-export function replaceState(raw) {
+export function replaceState(raw, { sync = true } = {}) {
   state = normalize(raw);
   persist();
+  if (sync) emitMutation({ type: 'replace', state });
 }
 
-export function resetState() {
+export function resetState({ sync = true } = {}) {
   state = emptyState();
   persist();
+  if (sync) emitMutation({ type: 'reset' });
 }
 
 export function exportJson() {

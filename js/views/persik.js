@@ -1,19 +1,19 @@
 import { STICKERS } from '../phrases.js';
-import { getState, updateSettings, exportJson, replaceState, resetState } from '../store.js';
+import { getState, updateSettings, exportJson, resetState } from '../store.js';
 import { openSheet, closeSheet } from '../components/sheet.js';
 import { showToast } from '../components/toast.js';
-import { formatHours } from '../feeding.js';
-import { clamp, toDateValue, escapeHtml } from '../util.js';
+import { formatHours, formatTime } from '../feeding.js';
+import { clamp, toDateValue } from '../util.js';
 import {
-  getSyncMeta, onSyncChange, enableSync, disableSync, adoptToken, pullNow, pushNow, isValidToken, widgetStub,
+  getSyncStatus, onSyncChange, pullNow, importBackup, widgetStub,
 } from '../sync.js';
-import { formatTime } from '../feeding.js';
 
 const els = {
   grid: document.getElementById('sticker-grid'),
   rules: document.getElementById('settings-rules'),
   quiet: document.getElementById('settings-quiet'),
   widget: document.getElementById('settings-widget'),
+  syncBadge: document.getElementById('sync-badge'),
   exportBtn: document.getElementById('data-export'),
   importBtn: document.getElementById('data-import'),
   fileInput: document.getElementById('data-file'),
@@ -34,7 +34,6 @@ export function initPersik() {
   els.rules.addEventListener('click', onRuleTap);
   els.quiet.addEventListener('change', onQuietChange);
   els.widget.addEventListener('click', onWidgetTap);
-  els.widget.addEventListener('change', onWidgetToggle);
   onSyncChange(renderWidget);
   renderWidget();
   bindData();
@@ -186,8 +185,8 @@ async function importFile() {
   try {
     const parsed = JSON.parse(await file.text());
     if (!Array.isArray(parsed.feedings)) throw new Error('bad file');
-    replaceState(parsed);
-    showToast(`Импортировано: ${parsed.feedings.length} записей`);
+    const { added, total } = await importBackup(parsed);
+    showToast(added ? `Добавлено записей: ${added} (всего ${total})` : `Все записи уже в дневнике (${total})`);
   } catch {
     showToast('Не удалось прочитать файл');
   }
@@ -213,42 +212,53 @@ function bindReset() {
 }
 
 function renderWidget() {
-  const meta = getSyncMeta();
-  const status = meta.lastError
-    ? `<span class="row__hint">${meta.lastError}</span>`
-    : meta.lastPushAt ? `<span class="row__hint">Отправлено в ${formatTime(meta.lastPushAt)}</span>` : '<span class="row__hint">Ещё не отправлялось</span>';
-  const enabledRows = meta.enabled ? `
-    <div class="row">
-      <div><span class="row__label">Код синхронизации</span><code class="sync-code">${meta.token}</code></div>
-      <button class="btn btn--ghost btn--inline" type="button" data-widget="copy-code">Скопировать</button>
-    </div>
-    <div class="row"><div><span class="row__label">Статус</span>${status}</div><button class="btn btn--ghost btn--inline" type="button" data-widget="push">Отправить</button></div>
-    <button class="btn btn--primary" type="button" data-widget="howto">Как поставить виджет</button>` : '';
+  const sync = getSyncStatus();
+  let hint;
+  let badge = 'Онлайн';
+  if (sync.lastError) {
+    hint = sync.lastError;
+    badge = sync.pendingCount ? `В очереди: ${sync.pendingCount}` : 'Офлайн';
+  } else if (sync.live) {
+    hint = sync.lastSyncAt ? `Общий дневник в реальном времени · обновлено в ${formatTime(sync.lastSyncAt)}` : 'Общий дневник подключён в реальном времени';
+    badge = 'Live';
+  } else if (sync.lastSyncAt) {
+    hint = `Общий дневник синхронизирован в ${formatTime(sync.lastSyncAt)}`;
+  } else {
+    hint = 'Подключение к общему дневнику…';
+  }
+
+  if (els.syncBadge) els.syncBadge.textContent = badge;
+
   els.widget.innerHTML = `
     <div class="row">
-      <div><span class="row__label">Синхронизация для виджета</span><span class="row__hint">Дневник уходит на сервер, виджет читает его оттуда. Скрипт копируй из того приложения, где ведёшь дневник</span></div>
-      <label class="switch"><input type="checkbox" data-widget="toggle" ${meta.enabled ? 'checked' : ''}><i></i></label>
+      <div>
+        <span class="row__label">Общий дневник Персика</span>
+        <span class="row__hint">${hint}</span>
+      </div>
+      <button class="btn btn--ghost btn--inline" type="button" data-widget="pull">Обновить</button>
     </div>
-    ${enabledRows}
-    <button class="btn btn--ghost" type="button" data-widget="restore">Подтянуть записи по коду</button>`;
-}
-
-function onWidgetToggle(e) {
-  if (e.target.dataset.widget !== 'toggle') return;
-  if (e.target.checked) {
-    enableSync();
-    showToast('Синхронизация включена');
-  } else {
-    disableSync();
-  }
+    <button class="btn btn--primary" type="button" data-widget="howto">Интерактивный виджет на экран</button>
+    <button class="btn btn--ghost" type="button" data-widget="share-app">Поделиться ссылкой на дневник</button>`;
 }
 
 function onWidgetTap(e) {
   const action = e.target.closest('[data-widget]')?.dataset.widget;
-  if (action === 'copy-code') copyText(getSyncMeta().token, 'Код скопирован');
-  if (action === 'push') pushNow().then((ok) => showToast(ok ? 'Отправлено' : 'Не получилось отправить'));
+  if (action === 'pull') pullNow().then((r) => showToast(r.ok ? 'Дневник обновлён' : 'Нет связи с сервером'));
   if (action === 'howto') openHowToSheet();
-  if (action === 'restore') openRestoreSheet();
+  if (action === 'share-app') shareAppLink();
+}
+
+async function shareAppLink() {
+  const url = new URL('./', location.href).href;
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: 'Персик — дневник кормления', url });
+      return;
+    } catch {
+      /* cancelled */
+    }
+  }
+  copyText(url, 'Ссылка на дневник скопирована');
 }
 
 async function copyText(text, message) {
@@ -261,57 +271,22 @@ async function copyText(text, message) {
 }
 
 function openHowToSheet() {
-  const token = getSyncMeta().token;
   openSheet(`
     <h3>Виджет Персика</h3>
     <ol class="steps">
-      <li>Делай это в том приложении, где ведёшь дневник (значок на экране «Домой»).</li>
-      <li>Поставь из App Store бесплатное приложение <b>Scriptable</b>.</li>
-      <li>Нажми кнопку ниже, скрипт скопируется в буфер.</li>
-      <li>В Scriptable нажми «+», вставь скрипт, назови его «Персик» и закрой.</li>
-      <li>На экране «Домой» зажми пустое место → «+» → найди Scriptable → выбери размер.</li>
-      <li>Зажми новый виджет → «Изменить виджет» → Script: «Персик».</li>
-      <li>Тап по виджету сразу записывает кормление и показывает «Ням!». Раньше двух часов Персик откажет. Виджет обновится через пару минут, приложение подтянет запись при следующем открытии.</li>
-      <li>Кнопка «Открыть дневник» в этом окне запускает команду <b>Персик</b> из «Быстрых команд»: создай её с одним действием «Открыть приложение» → «Персик».</li>
+      <li>Поставь или обнови из App Store бесплатное приложение <b>Scriptable</b> (версия 1.8+).</li>
+      <li>Нажми кнопку <b>«Скопировать скрипт»</b> ниже.</li>
+      <li>В Scriptable нажми «+», вставь скрипт, назови его <b>Персик</b> и сохрани.</li>
+      <li>На экране «Домой» зажми пустое место → «Изменить» → «Добавить виджет» → <b>Scriptable</b> (средний или маленький).</li>
+      <li>Зажми виджет → «Изменить виджет»:
+        <br>• <b>Script:</b> Персик
+        <br>• <b>When Interacting (При нажатии):</b> <b>Run Script</b></li>
     </ol>
-    <p class="sheet__hint">Код синхронизации уже вшит в скрипт. Правило двух часов работает и для виджета: раньше срока Персик откажет.</p>
+    <p class="sheet__hint">На виджете сразу видна шкала порогов (можно / пора / срочно) и кнопка «Покормить» — она кормит Персика прямо с домашнего экрана без открытия приложения.</p>
     <button class="btn btn--primary" type="button" id="copy-stub">Скопировать скрипт</button>
     <button class="btn btn--ghost" type="button" id="close-howto">Закрыть</button>
   `, (panel) => {
-    panel.querySelector('#copy-stub').addEventListener('click', () => copyText(widgetStub(token), 'Скрипт скопирован, вставь его в Scriptable'));
+    panel.querySelector('#copy-stub').addEventListener('click', () => copyText(widgetStub(), 'Скрипт скопирован, вставь его в Scriptable'));
     panel.querySelector('#close-howto').addEventListener('click', closeSheet);
   });
-}
-
-function openRestoreSheet() {
-  openSheet(`
-    <h3>Подтянуть записи</h3>
-    <p class="sheet__hint">Вставь код синхронизации с другого телефона. Записи объединятся с текущими, ничего не удалится. Дальше этот телефон будет отправлять дневник под этим же кодом.</p>
-    <div class="field"><label for="restore-code">Код</label><input id="restore-code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="32 символа" value="${escapeHtml(getSyncMeta().token || '')}"></div>
-    <p class="sheet__hint" id="restore-hint"></p>
-    <button class="btn btn--primary" type="button" id="restore-go">Подтянуть</button>
-  `, (panel) => {
-    panel.querySelector('#restore-go').addEventListener('click', () => restoreFromCode(panel));
-  });
-}
-
-async function restoreFromCode(panel) {
-  const hint = panel.querySelector('#restore-hint');
-  const code = panel.querySelector('#restore-code').value.trim().toLowerCase();
-  if (!isValidToken(code)) {
-    hint.textContent = 'Код выглядит неправильно.';
-    return;
-  }
-  adoptToken(code);
-  try {
-    const result = await pullNow();
-    if (result.status === 'empty') {
-      hint.textContent = 'На сервере по этому коду записей нет. Этот телефон теперь отправляет свои под этим кодом.';
-      return;
-    }
-    closeSheet();
-    showToast(result.added ? `Добавлено записей: ${result.added}` : 'Новых записей нет, всё уже на месте');
-  } catch {
-    hint.textContent = 'Сервер не ответил. Проверь интернет и попробуй ещё раз.';
-  }
 }

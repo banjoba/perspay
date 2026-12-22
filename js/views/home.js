@@ -1,4 +1,5 @@
-import { getState, addFeeding, removeFeeding } from '../store.js';
+import { getState } from '../store.js';
+import { feedPersikNow } from '../sync.js';
 import { computeStatus } from '../status.js';
 import { pickPhrase, pickTemplate, fillTemplate } from '../phrases.js';
 import { formatDuration, formatTime, formatCount, formatDayTitle } from '../feeding.js';
@@ -142,7 +143,7 @@ function onLogTap(e) {
   if (feeding) openFeedingSheet(feeding);
 }
 
-function onPawTap() {
+async function onPawTap() {
   const status = computeStatus(getState());
   if (!status.canFeed) {
     refuse(status);
@@ -150,9 +151,15 @@ function onPawTap() {
   }
   const at = Date.now();
   setTransient({ sticker: 'eating', phrase: pickPhrase('eating', { t: formatTime(at) }), label: 'Ням', tone: 'sage' }, 5000);
-  const feeding = addFeeding(at);
   burstConfetti(els.ringWrap);
-  showToast(`Покормлен в ${formatTime(at)}`, { actionLabel: 'Отменить', onAction: () => removeFeeding(feeding.id) });
+  const { undo } = await feedPersikNow({
+    onRemoteEarly: (res) => {
+      setTransient({ sticker: 'sly', phrase: res.message || 'Уже только что покормили!', label: 'Рано', tone: 'peach' }, 4500);
+      showToast(res.message || 'Персика уже только что покормили');
+      renderHome();
+    },
+  });
+  showToast(`Покормлен в ${formatTime(at)}`, { actionLabel: 'Отменить', onAction: undo });
 }
 
 function refuse(status) {
